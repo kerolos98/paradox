@@ -134,16 +134,24 @@ Use the Kaggle **GPU** accelerator first. The model currently uses ordinary
 PyTorch GPU operations, while a TPU requires a separate PyTorch/XLA or JAX port.
 GPU and TPU accelerators cannot be combined in one training process.
 
-Provide `.txt` files (one text sample per line), `.jsonl` files, or `.csv`
-files with a string `text` field, such as a small TinyStories export. In a
-Kaggle notebook:
+Enable Kaggle notebook Internet to stream a 50,000-story TinyStories subset
+directly; no manually attached dataset is needed. Alternatively, pass a local
+`.txt`, `.jsonl`, or `.csv` text dataset to `train_tokenizer.py` and
+`prepare_data.py`. In a Kaggle notebook:
 
 ```bash
-pip install tokenizers
-python train_tokenizer.py --input /kaggle/input/my-text --output /kaggle/working/tokenizer.json --vocab-size 32000
-python prepare_data.py --input /kaggle/input/my-text --tokenizer /kaggle/working/tokenizer.json --output /kaggle/working/train.bin
+git clone --branch kerolos98-hybrid-llama-1b https://github.com/kerolos98/paradox.git /kaggle/working/paradox
+cd /kaggle/working/paradox
+pip install "datasets>=2.0" "tokenizers>=0.15,<1" "huggingface-hub<2"
+python download_tinystories.py --output /kaggle/working/tinystories.txt --max-stories 50000
+python train_tokenizer.py --input /kaggle/working/tinystories.txt --output /kaggle/working/tokenizer.json --vocab-size 32000
+python prepare_data.py --input /kaggle/working/tinystories.txt --tokenizer /kaggle/working/tokenizer.json --output /kaggle/working/train.bin
 python train.py --tokens /kaggle/working/train.bin --tokenizer /kaggle/working/tokenizer.json --output-dir /kaggle/working/paradox-run --steps 1000 --run-steps 100 --sequence-length 256 --checkpoint-every 10
 ```
+
+TinyStories is for validating the end-to-end pipeline and produces a
+story-focused model, not a general-purpose assistant. Review the dataset's
+terms before redistributing its data or a trained checkpoint.
 
 `train.py` checkpoints model, optimizer, scheduler, gradient-scaler and RNG
 state, plus the token cursor and hashes of the token data and tokenizer. It
