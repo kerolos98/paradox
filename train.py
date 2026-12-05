@@ -6,12 +6,15 @@ import argparse
 import hashlib
 import json
 import os
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
+import torch.distributed as dist
 from tokenizers import Tokenizer
+from torch.nn.parallel import DistributedDataParallel
 
 from paradox import PARADOX, PARADOXConfig
 
@@ -26,7 +29,9 @@ def load_manifest(token_path: Path) -> dict[str, Any]:
     return manifest
 
 
-def training_settings(args: argparse.Namespace) -> dict[str, Any]:
+def training_settings(
+    args: argparse.Namespace, world_size: int
+) -> dict[str, Any]:
     return {
         "steps": args.steps,
         "batch_size": args.batch_size,
@@ -35,6 +40,7 @@ def training_settings(args: argparse.Namespace) -> dict[str, Any]:
         "learning_rate": args.learning_rate,
         "weight_decay": args.weight_decay,
         "seed": args.seed,
+        "world_size": world_size,
     }
 
 
@@ -66,6 +72,36 @@ def get_batch(
     return torch.from_numpy(batch).to(device=device), next_cursor
 
 
+def distributed_batch_cursors(
+    cursor: int,
+    rank: int,
+    world_size: int,
+    batch_size: int,
+    sequence_length: int,
+    token_count: int,
+) -> tuple[int, int]:
+    rank_stride = batch_size * (sequence_length - 1)
+    batch_cursor = (cursor + rank * rank_stride) % token_count
+    next_cursor = (cursor + world_size * rank_stride) % token_count
+    return batch_cursor, next_cursor
+
+
+def collect_rng_states(
+    device: torch.device, world_size: int
+) -> list[dict[str, torch.Tensor | None]]:
+    state = {
+        "torch": torch.get_rng_state(),
+        "cuda": torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
+    }
+    if world_size == 1:
+        return [state]
+    states: list[dict[str, torch.Tensor | None] | None] = [None] * world_size
+    dist.all_gather_object(states, state)
+    if any(rng_state is None for rng_state in states):
+        raise RuntimeError("failed to gather RNG state from every worker")
+    return [rng_state for rng_state in states if rng_state is not None]
+
+
 def checkpoint_payload(
     model: PARADOX,
     optimizer: torch.optim.Optimizer,
@@ -77,7 +113,7 @@ def checkpoint_payload(
     settings: dict[str, Any],
     manifest: dict[str, Any],
     tokenizer_sha256: str,
-    device: torch.device,
+    rng_states: list[dict[str, torch.Tensor | None]],
 ) -> dict[str, Any]:
     return {
         "model": model.state_dict(),
@@ -90,10 +126,9 @@ def checkpoint_payload(
         "training_settings": settings,
         "tokens_sha256": manifest["tokens_sha256"],
         "tokenizer_sha256": tokenizer_sha256,
-        "torch_rng_state": torch.get_rng_state(),
-        "cuda_rng_state": (
-            torch.cuda.get_rng_state(device) if device.type == "cuda" else None
-        ),
+        "rng_states": rng_states,
+        "torch_rng_state": rng_states[0]["torch"],
+        "cuda_rng_state": rng_states[0]["cuda"],
     }
 
 
@@ -126,6 +161,30 @@ def main() -> None:
     if args.learning_rate <= 0 or args.weight_decay < 0:
         raise ValueError("learning-rate must be positive and weight-decay nonnegative")
 
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    if world_size <= 0 or not 0 <= rank < world_size:
+        raise ValueError("invalid torchrun rank configuration")
+    distributed = world_size > 1
+    if distributed:
+        if not torch.cuda.is_available():
+            raise RuntimeError("multi-GPU training requires CUDA on every worker")
+        if torch.cuda.device_count() < world_size:
+            raise RuntimeError(
+                f"torchrun requested {world_size} workers but only "
+                f"{torch.cuda.device_count()} CUDA devices are visible"
+            )
+        if not 0 <= local_rank < torch.cuda.device_count():
+            raise ValueError("LOCAL_RANK does not identify a visible CUDA device")
+        torch.cuda.set_device(local_rank)
+        dist.init_process_group(backend="nccl")
+        device = torch.device("cuda", local_rank)
+    elif torch.cuda.is_available():
+        device = torch.device("cuda", 0)
+    else:
+        device = torch.device("cpu")
+
     tokenizer = Tokenizer.from_file(str(args.tokenizer))
     tokenizer_sha256 = hashlib.sha256(args.tokenizer.read_bytes()).hexdigest()
     manifest = load_manifest(args.tokens)
@@ -137,17 +196,16 @@ def main() -> None:
     config = PARADOXConfig.kaggle_free(vocab_size=tokenizer.get_vocab_size())
     if args.sequence_length > config.max_position_embeddings:
         raise ValueError("sequence-length exceeds the Kaggle profile context limit")
-    settings = training_settings(args)
+    settings = training_settings(args, world_size)
     tokens = np.memmap(
         args.tokens,
         mode="r",
         dtype=np.dtype(manifest["dtype"]),
         shape=(manifest["num_tokens"],),
     )
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    torch.manual_seed(args.seed)
+    torch.manual_seed(args.seed + rank)
     if device.type == "cuda":
-        torch.cuda.manual_seed_all(args.seed)
+        torch.cuda.manual_seed(args.seed + rank)
         torch.backends.cuda.matmul.allow_tf32 = True
     model = PARADOX(config).to(device)
     optimizer = torch.optim.AdamW(
@@ -173,7 +231,10 @@ def main() -> None:
         )
         if checkpoint["model_config"] != config.__dict__:
             raise ValueError("resume checkpoint model config does not match")
-        if checkpoint["training_settings"] != settings:
+        checkpoint_settings = checkpoint["training_settings"]
+        if "world_size" not in checkpoint_settings:
+            checkpoint_settings = {**checkpoint_settings, "world_size": 1}
+        if checkpoint_settings != settings:
             raise ValueError("resume training settings must match the checkpoint")
         if checkpoint["tokens_sha256"] != manifest["tokens_sha256"]:
             raise ValueError("resume token dataset differs from the checkpoint")
@@ -185,9 +246,28 @@ def main() -> None:
         scaler.load_state_dict(checkpoint["scaler"])
         step = checkpoint["step"]
         data_cursor = checkpoint["data_cursor"]
-        torch.set_rng_state(checkpoint["torch_rng_state"])
-        if device.type == "cuda" and checkpoint["cuda_rng_state"] is not None:
-            torch.cuda.set_rng_state(checkpoint["cuda_rng_state"], device=device)
+        rng_states = checkpoint.get("rng_states")
+        if rng_states is None:
+            rng_states = [
+                {
+                    "torch": checkpoint["torch_rng_state"],
+                    "cuda": checkpoint["cuda_rng_state"],
+                }
+            ]
+        if len(rng_states) != world_size:
+            raise ValueError("resume checkpoint worker count does not match")
+        torch.set_rng_state(rng_states[rank]["torch"])
+        if device.type == "cuda" and rng_states[rank]["cuda"] is not None:
+            torch.cuda.set_rng_state(rng_states[rank]["cuda"], device=device)
+
+    training_model: torch.nn.Module = model
+    if distributed:
+        training_model = DistributedDataParallel(
+            model,
+            device_ids=[local_rank],
+            output_device=local_rank,
+            find_unused_parameters=True,
+        )
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     checkpoint_path = args.output_dir / "checkpoint.pt"
@@ -195,29 +275,45 @@ def main() -> None:
     session_end = args.steps
     if args.run_steps is not None:
         session_end = min(args.steps, step + args.run_steps)
-    print(
-        f"device={device}, parameters={config.estimated_parameter_count:,}, "
-        f"step={step}/{args.steps}, this_session_until={session_end}"
-    )
+    if rank == 0:
+        print(
+            f"device={device}, workers={world_size}, "
+            f"parameters={config.estimated_parameter_count:,}, "
+            f"step={step}/{args.steps}, this_session_until={session_end}"
+        )
     for current_step in range(step, session_end):
         optimizer.zero_grad(set_to_none=True)
         accumulated_loss = 0.0
-        for _ in range(args.gradient_accumulation):
-            batch, data_cursor = get_batch(
-                tokens,
+        for micro_step in range(args.gradient_accumulation):
+            batch_cursor, data_cursor = distributed_batch_cursors(
                 data_cursor,
+                rank,
+                world_size,
+                args.batch_size,
+                args.sequence_length,
+                manifest["num_tokens"],
+            )
+            batch, _ = get_batch(
+                tokens,
+                batch_cursor,
                 args.batch_size,
                 args.sequence_length,
                 device,
             )
-            if device.type == "cuda":
-                with torch.autocast(device_type="cuda", dtype=amp_dtype):
-                    _, loss = model(batch, labels=batch)
-            else:
-                _, loss = model(batch, labels=batch)
-            accumulated_loss += loss.detach().float().item()
-            scaled_loss = loss / args.gradient_accumulation
-            scaler.scale(scaled_loss).backward()
+            sync_context = (
+                training_model.no_sync()
+                if distributed and micro_step < args.gradient_accumulation - 1
+                else nullcontext()
+            )
+            with sync_context:
+                if device.type == "cuda":
+                    with torch.autocast(device_type="cuda", dtype=amp_dtype):
+                        _, loss = training_model(batch, labels=batch)
+                else:
+                    _, loss = training_model(batch, labels=batch)
+                accumulated_loss += loss.detach().float().item()
+                scaled_loss = loss / args.gradient_accumulation
+                scaler.scale(scaled_loss).backward()
         scaler.unscale_(optimizer)
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
         scaler.step(optimizer)
@@ -229,33 +325,44 @@ def main() -> None:
             or step == args.steps
             or step == session_end
         ):
-            atomic_save(
-                checkpoint_payload(
-                    model,
-                    optimizer,
-                    scheduler,
-                    scaler,
-                    step,
-                    data_cursor,
-                    config,
-                    settings,
-                    manifest,
-                    tokenizer_sha256,
-                    device,
-                ),
-                checkpoint_path,
-            )
+            rng_states = collect_rng_states(device, world_size)
+            if rank == 0:
+                atomic_save(
+                    checkpoint_payload(
+                        model,
+                        optimizer,
+                        scheduler,
+                        scaler,
+                        step,
+                        data_cursor,
+                        config,
+                        settings,
+                        manifest,
+                        rng_states,
+                    ),
+                    checkpoint_path,
+                )
+            if distributed:
+                dist.barrier()
         if step % 10 == 0 or step == 1 or step == session_end:
             mean_loss = accumulated_loss / args.gradient_accumulation
-            print(
-                f"step={step}/{args.steps} loss={mean_loss:.4f} "
-                f"lr={scheduler.get_last_lr()[0]:.2e} "
-                f"checkpoint={checkpoint_path}"
-            )
-    if step == args.steps:
-        print("Training target reached.")
-    else:
-        print(f"Session segment complete at step {step}/{args.steps}.")
+            if distributed:
+                loss_sum = torch.tensor(mean_loss, device=device)
+                dist.all_reduce(loss_sum, op=dist.ReduceOp.SUM)
+                mean_loss = loss_sum.item() / world_size
+            if rank == 0:
+                print(
+                    f"step={step}/{args.steps} loss={mean_loss:.4f} "
+                    f"lr={scheduler.get_last_lr()[0]:.2e} "
+                    f"checkpoint={checkpoint_path}"
+                )
+    if rank == 0:
+        if step == args.steps:
+            print("Training target reached.")
+        else:
+            print(f"Session segment complete at step {step}/{args.steps}.")
+    if distributed:
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":

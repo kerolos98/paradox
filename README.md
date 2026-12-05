@@ -130,9 +130,9 @@ positions, and a 512-token attention window. This text-only training pipeline
 is intended for experiments and short educational runs; it does not train the
 vision encoder or make a small model broadly capable.
 
-Use the Kaggle **GPU** accelerator first. The model currently uses ordinary
-PyTorch GPU operations, while a TPU requires a separate PyTorch/XLA or JAX port.
-GPU and TPU accelerators cannot be combined in one training process.
+The trainer supports one GPU directly or multiple GPUs with PyTorch
+DistributedDataParallel. A TPU still requires a separate PyTorch/XLA or JAX
+port; GPUs and TPUs cannot be combined in one training process.
 
 Enable Kaggle notebook Internet to stream a 50,000-story TinyStories subset
 directly; no manually attached dataset is needed. Alternatively, pass a local
@@ -140,14 +140,21 @@ directly; no manually attached dataset is needed. Alternatively, pass a local
 `prepare_data.py`. In a Kaggle notebook:
 
 ```bash
-git clone --branch kerolos98-hybrid-llama-1b https://github.com/kerolos98/paradox.git /kaggle/working/paradox
+git clone --branch main https://github.com/kerolos98/paradox.git /kaggle/working/paradox
 cd /kaggle/working/paradox
 pip install "datasets>=2.0" "tokenizers>=0.15,<1" "huggingface-hub<2"
 python download_tinystories.py --output /kaggle/working/tinystories.txt --max-stories 50000
 python train_tokenizer.py --input /kaggle/working/tinystories.txt --output /kaggle/working/tokenizer.json --vocab-size 32000
 python prepare_data.py --input /kaggle/working/tinystories.txt --tokenizer /kaggle/working/tokenizer.json --output /kaggle/working/train.bin
-python train.py --tokens /kaggle/working/train.bin --tokenizer /kaggle/working/tokenizer.json --output-dir /kaggle/working/paradox-run --steps 1000 --run-steps 100 --sequence-length 256 --checkpoint-every 10
+torchrun --standalone --nproc_per_node=2 train.py --tokens /kaggle/working/train.bin --tokenizer /kaggle/working/tokenizer.json --output-dir /kaggle/working/paradox-run --steps 1000 --run-steps 100 --sequence-length 256 --checkpoint-every 10
 ```
+
+Use the `torchrun` command when Kaggle provides two T4 GPUs; it launches one
+worker per GPU. `--batch-size` is per GPU, so the default batch and gradient
+accumulation process twice as many sequences per step on two GPUs. To keep the
+same effective batch size as one GPU, add `--gradient-accumulation 4` (the
+default is 8). Keep the GPU worker count unchanged when resuming a checkpoint.
+For one GPU, run the same command with `python train.py` instead.
 
 TinyStories is for validating the end-to-end pipeline and produces a
 story-focused model, not a general-purpose assistant. Review the dataset's
